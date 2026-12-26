@@ -1,0 +1,60 @@
+name: Crowd
+on:
+  schedule:
+    - cron: "13,43 12-22 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: crowd
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: pip install -q --break-system-packages onnxruntime opencv-python-headless numpy
+      - run: |
+          mkdir -p /tmp/out && cd /tmp/out
+          curl -sSfL -o /tmp/eye.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx
+          echo "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063  /tmp/eye.onnx" | sha256sum -c -
+          curl -sf -o crowd.json "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/crowd/crowd.json" || echo "first run"
+          cat > /tmp/count.py <<'PY'
+          # Counts the people on Stratton's public cameras. It saves only the numbers, never the pictures.
+          import json, os, time, hashlib, urllib.request, cv2, numpy as np, onnxruntime as ort
+          CAMS = {"base": "H-_sGi4Sbtk", "mid": "AhcH03HwuH0", "bowl": "ildHe_RG1Mk", "sun": "ATM2utwOLOE", "top": "9E00W9R_Cnc"}
+          S = ort.InferenceSession("/tmp/eye.onnx"); N = S.get_inputs()[0].name; g = []; st = []
+          for s in (8, 16, 32):
+              n = 640//s; y, x = np.mgrid[:n, :n]; g.append(np.stack([x, y], -1).reshape(-1, 2)); st.append(np.full((n*n, 1), s))
+          G = np.concatenate(g); T = np.concatenate(st)
+          def people(im):
+              big = cv2.resize(im, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC); H, W = big.shape[:2]; B = []; C = []
+              for y in sorted({min(v, H-640) for v in range(0, H, 520)}):
+                  for x in sorted({min(v, W-640) for v in range(0, W, 520)}):
+                      o = S.run(None, {N: big[y:y+640, x:x+640].astype(np.float32).transpose(2, 0, 1)[None]})[0][0]
+                      c = o[:, 4]*o[:, 5]; k = c > .3; xy = (o[k, :2]+G[k])*T[k]; wh = np.exp(o[k, 2:4])*T[k]
+                      for (cx, cy), (w, h), s in zip(xy, wh, c[k]):
+                          if h > w*1.25: B.append([float(cx-w/2+x), float(cy-h/2+y), float(w), float(h)]); C.append(float(s))
+              return len(cv2.dnn.NMSBoxes(B, C, .3, .45)) if B else 0
+          try: old = json.load(open("crowd.json"))
+          except Exception: old = {}
+          seen, marks = {}, old.get("marks", {})
+          for name, v in CAMS.items():
+              try:
+                  raw = urllib.request.urlopen(f"https://i.ytimg.com/vi/{v}/maxresdefault_live.jpg?t={int(time.time())}", timeout=20).read()
+                  m = hashlib.sha256(raw).hexdigest()[:12]; im = cv2.imdecode(np.frombuffer(raw, np.uint8), 1)
+                  if m == marks.get(name): print(name, "same picture as last time, skipped"); continue
+                  marks[name] = m
+                  if im is None or im.shape[1] < 1000: print(name, "no good picture"); continue
+                  if im.mean() < 35: print(name, "too dark"); continue
+                  seen[name] = people(im)
+              except Exception as e: print(name, "missed:", e)
+          log = old.get("log", [])
+          if seen: log = (log+[{"t": int(time.time()), **seen}])[-700:]
+          json.dump({"marks": marks, "log": log}, open("crowd.json", "w"), separators=(",", ":"))
+          print("people seen:", seen)
+          PY
+          python3 /tmp/count.py
+          git init -q -b crowd
+          git add crowd.json
+          git -c user.name=crowd -c user.email=crowd@users.noreply.github.com commit -qm "People count"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" crowd
