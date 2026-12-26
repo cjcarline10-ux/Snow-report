@@ -10,7 +10,7 @@ concurrency:
 jobs:
   count:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - run: pip install -q --break-system-packages onnxruntime opencv-python-headless numpy
       - run: |
@@ -37,17 +37,19 @@ jobs:
               return len(cv2.dnn.NMSBoxes(B, C, .3, .45)) if B else 0
           try: old = json.load(open("crowd.json"))
           except Exception: old = {}
+          # Three looks, about 4 minutes apart, keeping the most people seen: the main cam turns, so one picture can miss them.
           seen, marks = {}, old.get("marks", {})
-          for name, v in CAMS.items():
-              try:
-                  raw = urllib.request.urlopen(f"https://i.ytimg.com/vi/{v}/maxresdefault_live.jpg?t={int(time.time())}", timeout=20).read()
-                  m = hashlib.sha256(raw).hexdigest()[:12]; im = cv2.imdecode(np.frombuffer(raw, np.uint8), 1)
-                  if m == marks.get(name): print(name, "same picture as last time, skipped"); continue
-                  marks[name] = m
-                  if im is None or im.shape[1] < 1000: print(name, "no good picture"); continue
-                  if im.mean() < 35: print(name, "too dark"); continue
-                  seen[name] = people(im)
-              except Exception as e: print(name, "missed:", e)
+          for turn in range(3):
+              if turn: time.sleep(230)
+              for name, v in CAMS.items():
+                  try:
+                      raw = urllib.request.urlopen(f"https://i.ytimg.com/vi/{v}/maxresdefault_live.jpg?t={int(time.time())}", timeout=20).read()
+                      m = hashlib.sha256(raw).hexdigest()[:12]; im = cv2.imdecode(np.frombuffer(raw, np.uint8), 1)
+                      if m == marks.get(name): continue
+                      marks[name] = m
+                      if im is None or im.shape[1] < 1000 or im.mean() < 35: print(name, "no good picture"); continue
+                      n = people(im); print(turn+1, name, n); seen[name] = max(n, seen.get(name, 0))
+                  except Exception as e: print(name, "missed:", e)
           log = old.get("log", [])
           if seen: log = (log+[{"t": int(time.time()), **seen}])[-700:]
           json.dump({"marks": marks, "log": log}, open("crowd.json", "w"), separators=(",", ":"))
